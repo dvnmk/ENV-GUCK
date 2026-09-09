@@ -7,6 +7,8 @@
 
 #define ARRAY_LEN(x) (sizeof(x) / sizeof((x)[0]))
 
+#define ESPNOW_CHANNEL 1
+
 unsigned long lastSend = 0;
 const unsigned long SEND_INTERVAL = 10000;
 
@@ -1313,7 +1315,8 @@ void setup() {
 
     WiFi.softAP(
         "ENV_PRO_AP",
-        "12345678"
+        "12345678",
+				ESPNOW_CHANNEL
     );
 
     Serial.print(
@@ -1345,7 +1348,7 @@ void setup() {
         6
     );
 
-    peerInfo.channel = 0;
+		peerInfo.channel = ESPNOW_CHANNEL;
     peerInfo.encrypt = false;
 
     if (

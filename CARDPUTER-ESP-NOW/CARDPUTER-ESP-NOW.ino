@@ -4,6 +4,8 @@
 #include <SD.h>
 #include <SPI.h>
 
+#define ESPNOW_CHANNEL 1
+
 /* ============================================================
  * ESP-NOW SENSOR PAYLOAD
  *
@@ -2100,7 +2102,7 @@ if (SD.begin()) {
      * -------------------------------------------------------- */
 
     WiFi.mode(WIFI_STA);
-
+		WiFi.setChannel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
 
     Serial.print(
         "Cardputer MAC: "
@@ -2109,6 +2111,8 @@ if (SD.begin()) {
     Serial.println(
         WiFi.macAddress()
     );
+
+		Serial.printf("ESP-NOW channel: %d\n", WiFi.channel());
 
 
     /* --------------------------------------------------------
