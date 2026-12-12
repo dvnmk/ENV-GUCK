@@ -1,5 +1,7 @@
 #include <ArduinoOTA.h>
 #include <WiFi.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
 #include <WebServer.h>
 #include "M5UnitENV.h"
 #include "secrets.h"
@@ -17,12 +19,16 @@ float altMin = NAN, altMax = NAN;
 const uint32_t SENSOR_INTERVAL = 10UL * 1000UL;
 const uint32_t HISTORY_INTERVAL = 60UL * 1000UL;
 const uint32_t STATS_INTERVAL = 24UL * 60UL * 60UL * 1000UL;
-const uint32_t WIFI_RETRY_INTERVAL = 30UL * 1000UL;
+const uint32_t WIFI_RETRY_INTERVAL = 60UL * 1000UL;          // nudge reconnect if auto-reconnect stalls
+const uint32_t WIFI_RESTART_TIMEOUT = 10UL * 60UL * 1000UL;  // reboot if offline this long
+const uint32_t WATCHDOG_TIMEOUT_MS = 30UL * 1000UL;          // reset if loop() is stuck this long
 const uint32_t DIAGNOSTIC_INTERVAL = 5UL * 60UL * 1000UL;
 
 uint32_t lastSensorUpdate = 0;
 uint32_t lastHistoryUpdate = 0;
 uint32_t lastWiFiRetry = 0;
+uint32_t wifiLostAt = 0;          // 0 = connected
+volatile bool wifiGotIP = false;  // set by the Wi-Fi event task, handled in loop()
 uint32_t lastDiagnostic = 0;
 uint32_t statsStart = 0;
 
@@ -107,6 +113,7 @@ class JsonChunkWriter {
     if (used == 0) return;
     server.sendContent(buffer, used);
     used = 0;
+    esp_task_wdt_reset();  // a slow client can make /api/history take a while
   }
 
  private:
@@ -187,36 +194,93 @@ void handleRoot() {
   server.send_P(200, "text/html", PAGE);
 }
 
+void onWiFiEvent(arduino_event_id_t event) {
+  // Runs in the Wi-Fi event task: only set a flag, do the work in loop().
+  if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) wifiGotIP = true;
+}
+
+void restartNetworkServices() {
+  // mDNS (env3.local) often stops answering after a reconnect.
+  // Restarting ArduinoOTA also restarts mDNS.
+  ArduinoOTA.end();
+  ArduinoOTA.begin();
+  Serial.printf("Wi-Fi connected, IP=%s\n", WiFi.localIP().toString().c_str());
+}
+
 void keepWiFiAlive() {
-  if (WiFi.status() == WL_CONNECTED) return;
-  if (millis() - lastWiFiRetry < WIFI_RETRY_INTERVAL) return;
-  lastWiFiRetry = millis();
-  Serial.println("Wi-Fi disconnected; reconnecting");
-  WiFi.disconnect();
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  if (wifiGotIP) {
+    wifiGotIP = false;
+    restartNetworkServices();
+  }
+
+  const uint32_t now = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiLostAt = 0;
+    return;
+  }
+
+  // Let the core's auto-reconnect work; don't disconnect()/begin() over it.
+  if (wifiLostAt == 0) {
+    wifiLostAt = now;
+    lastWiFiRetry = now;
+    Serial.println("Wi-Fi lost; waiting for auto-reconnect");
+    return;
+  }
+  if (now - wifiLostAt >= WIFI_RESTART_TIMEOUT) {
+    Serial.println("Wi-Fi offline too long; restarting");
+    Serial.flush();
+    ESP.restart();
+  }
+  if (now - lastWiFiRetry >= WIFI_RETRY_INTERVAL) {
+    lastWiFiRetry = now;
+    Serial.println("Wi-Fi still offline; calling reconnect");
+    WiFi.reconnect();
+  }
+}
+
+void startWatchdog() {
+  esp_task_wdt_config_t config = {};
+  config.timeout_ms = WATCHDOG_TIMEOUT_MS;
+  config.idle_core_mask = 0;
+  config.trigger_panic = true;
+  // The core may already have started the task watchdog; reconfigure it, else start it.
+  if (esp_task_wdt_reconfigure(&config) != ESP_OK) esp_task_wdt_init(&config);
+  esp_task_wdt_add(NULL);  // watch the loop() task
+}
+
+void restartAfterSensorFailure(const char* message) {
+  Serial.println(message);
+  Serial.println("Restarting in 10 s");
+  Serial.flush();
+  delay(10000);
+  ESP.restart();
 }
 
 void setup() {
   Serial.begin(115200);
+  Serial.printf("Boot, reset reason=%d\n", (int)esp_reset_reason());
   Wire.begin(2, 1);
 
   if (!qmp.begin(&Wire, QMP6988_SLAVE_ADDRESS_L, 2, 1, 400000U)) {
-    Serial.println("Couldn't find QMP6988");
-    while (true) delay(1000);
+    restartAfterSensorFailure("Couldn't find QMP6988");
   }
   if (!sht3x.begin(&Wire, SHT3X_I2C_ADDR, 2, 1, 400000U)) {
-    Serial.println("Couldn't find SHT3X");
-    while (true) delay(1000);
+    restartAfterSensorFailure("Couldn't find SHT3X");
   }
+  Wire.setTimeOut(50);  // ms; keep a stuck I2C read from hanging loop()
 
+  WiFi.onEvent(onWiFiEvent);
   WiFi.mode(WIFI_STA);
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
+  // OTA and mDNS are started by keepWiFiAlive() each time Wi-Fi gets an IP.
   ArduinoOTA.setHostname("env3");
-  ArduinoOTA.begin();
+  // An OTA upload blocks loop(), so stop watching it during the upload.
+  ArduinoOTA.onStart([]() { esp_task_wdt_delete(NULL); });
+  ArduinoOTA.onError([](ota_error_t) { esp_task_wdt_add(NULL); });
 
   server.on("/", handleRoot);
   server.on("/api/readings", handleReadings);
@@ -225,10 +289,12 @@ void setup() {
 
   resetStats();
   lastHistoryUpdate = millis();
+  startWatchdog();
   Serial.println("Webserver ready!!!");
 }
 
 void loop() {
+  esp_task_wdt_reset();
   keepWiFiAlive();
   server.handleClient();
   ArduinoOTA.handle();
